@@ -7,19 +7,28 @@
 디자인은 이 파일에 고정되어 있다. 에이전트는 JSON만 쓴다. 모든 글자는 여기서 이스케이프하고,
 링크는 http(s)만 건다. 메일·메시지에서 온 글이 그대로 HTML이 되지 않게 하기 위해서다.
 
+글의 역할은 네 가지 모양으로만 구분한다 (모든 절 공통, rich()가 처리한다):
+  주제 = 굵게 (머리말, 제목, "준비"·"할 일" 같은 꼬리표)
+  일반 안내 = 본문색
+  남의 말 인용 = 회색. 문장 안에서는 큰따옴표 "…"로 감싼 부분, 답할 것의 quote는 전체.
+  사람·회사 이름 = 굵게 + 연보라 바탕. 위키 사람 페이지(type: person)의 파일명에 있는 한글 실명·영문명과 데이터의 names.
+작은 회색 글씨는 날짜·출처·참석자·링크 같은 부가 정보에만 쓴다.
+
 DATA.json (없는 키는 그 절을 "없음"으로 그린다):
 
 {
   "date": "2026-11-12", "weekday": "목",
   "window": "2026-11-11 00:00 ~ 14:35",
   "summary": "한두 문장 요약",
+  "names": ["카카오게임즈", "윤종근"],   # 이 보고서에 나오는 회사 이름과, 위키에 사람 페이지가 없는 사람 이름. 위키에 있는 사람은 넣지 않아도 된다.
   "weather": weather.sh --json 의 출력 그대로 | {"error": "가져오지 못함 — 이유"},
   "focus":   [{"tag": "답할 것|약속|확인|정리|기한", "title": "", "detail": "", "source": "Slack #채널", "url": ""}],
   "schedule": [{"time": "10:00–11:00", "title": "", "people": "", "prep": "", "url": ""}],
   "schedule_note": "겹침·미응답 초대·내일 일정 수 등 한 줄",
   "reply":   [{"source": "", "from": "", "when": "11-11 19:03", "quote": "", "ask": "", "url": ""}],
-  "fyi":     [{"source": "", "text": "", "url": ""}],
-  "promised": [{"text": "", "meta": "", "url": ""}],
+  "fyi":     [{"source": "프로젝트 · 주제 (굵은 머리말이 된다)", "text": "", "url": ""}],
+  "promised": [{"text": "머리말 — 본문", "meta": "", "url": ""}],   # promised·waiting·carried·resolved, wiki의 items 공통:
+                                                              # text의 첫 " — " 앞이 굵은 머리말이 된다. "title"을 따로 주면 그것이 머리말이다.
   "waiting":  [{"text": "", "meta": "", "url": ""}],
   "carried":  [{"text": "", "meta": "3일째", "url": ""}],
   "resolved": [{"text": "", "meta": "", "url": ""}],
@@ -54,6 +63,68 @@ STATE_CLASS = {"완료": "ok", "연결 없음": "off", "실패": "bad", "잘림"
 
 def e(v):
     return html.escape(str(v if v is not None else ""), quote=True)
+
+
+NAME_RE = None  # render()가 위키와 데이터에서 모은 이름으로 채운다
+QUOTE_RE = re.compile(r'"[^"\n]{1,800}"|“[^”\n]{1,800}”')
+HANGUL = "가-힣"
+ASCII_L, ASCII_R = r"(?<![A-Za-z0-9_\-#/.@])", r"(?![A-Za-z0-9_\-])"   # 채널 이름(#kg-aiz), 주소, 회의실 이름(AIZ-7층) 속 글자는 이름으로 보지 않는다
+PARTICLE = r"(?=(?:에게|한테|님|씨|[은는이가을를와과의도께][\s,.)]))"
+
+
+def collect_names(extra):
+    """굵게+연보라로 표시할 사람·회사 이름. 별칭(aliases)은 '제시', '페이'처럼 보통 낱말과 겹쳐 쓰지 않는다."""
+    names = {str(n).strip() for n in extra or []}
+    if WIKI.is_dir():
+        for page in WIKI.rglob("*.md"):
+            try:
+                with page.open(encoding="utf-8") as f:
+                    head = f.read(400)
+            except OSError:
+                continue
+            if not re.search(r"^type:\s*person\s*$", head, re.M):
+                continue
+            stem = re.sub(r"\s*\(.*?\)\s*$", "", page.stem).strip()   # '김지훈 Alex (카카오게임즈)' → '김지훈 Alex'
+            names.add(stem)
+            m = re.match(rf"^([{HANGUL}]{{2,5}})\s+(.+)$", stem)
+            if m:
+                names.update(m.groups())
+    return {n for n in names if len(n) >= 2}
+
+
+def name_pattern(names):
+    parts = []
+    for n in sorted(names, key=len, reverse=True):   # 긴 이름 먼저: '박우람 Dennis'가 '박우람'보다 앞선다
+        left = f"(?<![{HANGUL}])" if re.match(f"[{HANGUL}]", n[0]) else ASCII_L
+        if not re.match(f"[{HANGUL}]", n[-1]):
+            right = ASCII_R
+        elif len(n) <= 2:   # 두 글자 한글 이름은 다른 낱말의 앞부분일 수 있어 뒤가 끊기거나 조사일 때만
+            right = f"(?:(?![{HANGUL}])|{PARTICLE})"
+        else:
+            right = ""
+        parts.append(left + re.escape(n) + right)
+    return re.compile("|".join(parts)) if parts else None
+
+
+def mark_names(text):
+    text = str(text if text is not None else "")
+    if not NAME_RE:
+        return e(text)
+    out, pos = "", 0
+    for m in NAME_RE.finditer(text):
+        out += e(text[pos:m.start()]) + f'<mark class="who">{e(m.group())}</mark>'
+        pos = m.end()
+    return out + e(text[pos:])
+
+
+def rich(v):
+    """글 한 덩이를 이스케이프하면서 인용(큰따옴표 안)은 회색, 사람·회사 이름은 굵게+연보라로 표시한다."""
+    text = str(v if v is not None else "")
+    out, pos = "", 0
+    for m in QUOTE_RE.finditer(text):
+        out += mark_names(text[pos:m.start()]) + f'<span class="said">{mark_names(m.group())}</span>'
+        pos = m.end()
+    return out + mark_names(text[pos:])
 
 
 def link(url, label="원문"):
@@ -98,32 +169,86 @@ def weather_block(w):
 </aside>'''
 
 
+def split_lead(it, limit=60):
+    """항목의 굵은 머리말과 본문. title이 있으면 그것을 머리말로, 없으면 text를 첫 ' — '에서 나눈다.
+    나눌 곳이 없으면 짧은 글은 머리말만, 긴 글은 본문만 된다."""
+    text = str(it.get("text") or "").strip()
+    if it.get("title"):
+        return str(it["title"]).strip(), text
+    head, sep, rest = text.partition(" — ")
+    if sep and len(head) <= limit:
+        return head.strip(), rest.strip()
+    if len(text) <= limit:
+        return text, ""
+    return "", text
+
+
+def row(lead="", body="", meta="", url="", label="원문", extra=""):
+    """모든 목록이 같이 쓰는 한 행: 왼쪽에 머리말(굵게)과 본문, 오른쪽에 날짜·며칠째와 원문 링크."""
+    main = (f'<p class="lead">{rich(lead)}</p>' if lead else "") + (f'<p class="body">{rich(body)}</p>' if body else "") + extra
+    side = " ".join(x for x in (f'<span>{e(meta)}</span>' if meta else "", link(url, label)) if x)
+    side = f'<div class="side">{side}</div>' if side else ""
+    return f'<li class="row"><div class="main">{main}</div>{side}</li>'
+
+
+def rows(items, none="없음", lead_key=None):
+    """lead_key가 있으면 그 키(예: source)가 머리말이고 text 전체가 본문이다."""
+    if not items:
+        return empty(none)
+    out = ""
+    for it in items:
+        if lead_key and it.get(lead_key):
+            lead, body = str(it[lead_key]), str(it.get("text") or "")
+        else:
+            lead, body = split_lead(it)
+        out += row(lead, body, it.get("meta"), it.get("url"))
+    return f'<ul class="rows">{out}</ul>'
+
+
+def fold(summary_html, body_html, open_=False, cls=""):
+    return (f'<details class="fold {cls}"{" open" if open_ else ""}><summary>{summary_html}</summary>'
+            f'{body_html}</details>')
+
+
+def glance_block(d):
+    """맨 위 건수 띠. 숫자를 누르면 그 절로 간다."""
+    n = lambda k: len(d.get(k) or [])
+    cells = [("챙길 것", "focus", n("focus")), ("일정", "schedule", n("schedule")), ("답할 것", "reply", n("reply")),
+             ("알아둘 것", "fyi", n("fyi")), ("약속", "promised", n("promised")), ("기다림", "waiting", n("waiting")),
+             ("이월", "carried", n("carried")), ("해결", "resolved", n("resolved")),
+             ("위키 점검", "wiki", n("wiki")), ("제안", "sugg", n("suggestions"))]
+    out = "".join(f'<a href="#{sid}" class="{"zero" if not c else ""}"><b>{c}</b><span>{label}</span></a>'
+                  for label, sid, c in cells)
+    return f'<nav class="glance" aria-label="한눈에 보기">{out}</nav>'
+
+
 def focus_block(items, date):
     if not items:
         return empty("오늘 꼭 챙길 것은 없습니다.")
-    rows = ""
+    out = ""
     for n, it in enumerate(items, 1):
         tag = it.get("tag") or ""
         pill = f'<span class="pill {TAG_CLASS.get(tag, "check")}">{e(tag)}</span>' if tag else ""
         src = " · ".join(x for x in (e(it.get("source")) if it.get("source") else "", link(it.get("url"))) if x)
-        detail = f'<p class="detail">{e(it["detail"])}</p>' if it.get("detail") else ""
-        rows += f'''<li>
+        detail = f'<p class="body">{rich(it["detail"])}</p>' if it.get("detail") else ""
+        src = f'<p class="aux">{src}</p>' if src else ""
+        out += f'''<li>
 <input type="checkbox" id="focus-{e(date)}-{n}" aria-label="{n}번 끝냄">
-<div class="focus-body"><p class="focus-title"><span class="num">{n}</span>{pill}<label for="focus-{e(date)}-{n}">{e(it.get("title"))}</label></p>
-{detail}<p class="meta">{src}</p></div>
+<div class="main"><p class="lead"><span class="num">{n}</span>{pill}<label for="focus-{e(date)}-{n}">{rich(it.get("title"))}</label></p>
+{detail}{src}</div>
 </li>'''
-    return f'<ol class="focus">{rows}</ol>'
+    return f'<ol class="focus">{out}</ol>'
 
 
 def schedule_block(items, note):
     body = ""
     for it in items or []:
-        people = f'<p class="meta">{e(it["people"])}</p>' if it.get("people") else ""
-        prep = f'<p class="detail"><span class="k">준비</span>{e(it["prep"])}</p>' if it.get("prep") else ""
-        body += (f'<li><span class="time">{e(it.get("time"))}</span><div><p class="row-title">{e(it.get("title"))} '
+        people = f'<p class="aux">{mark_names(it["people"])}</p>' if it.get("people") else ""
+        prep = f'<p class="body"><span class="k">준비</span>{rich(it["prep"])}</p>' if it.get("prep") else ""
+        body += (f'<li><span class="time">{e(it.get("time"))}</span><div class="main"><p class="lead">{rich(it.get("title"))} '
                  f'{link(it.get("url"), "일정")}</p>{people}{prep}</div></li>')
     body = f'<ul class="sched">{body}</ul>' if body else empty("오늘 일정이 없습니다.")
-    return body + (f'<p class="note">{e(note)}</p>' if note else "")
+    return body + (f'<p class="aux note">{rich(note)}</p>' if note else "")
 
 
 def reply_block(items):
@@ -131,30 +256,27 @@ def reply_block(items):
         return empty("답을 기다리는 것이 없습니다.")
     out = ""
     for it in items:
-        head = " · ".join(e(x) for x in (it.get("source"), it.get("from"), it.get("when")) if x)
-        quote = f'<blockquote>{e(it["quote"])}</blockquote>' if it.get("quote") else ""
-        ask = f'<p class="detail"><span class="k">할 일</span>{e(it["ask"])}</p>' if it.get("ask") else ""
-        out += f'<li><p class="meta">{head} {link(it.get("url"))}</p>{quote}{ask}</li>'
+        side = " ".join(x for x in (f'<span>{e(it["when"])}</span>' if it.get("when") else "", link(it.get("url"))) if x)
+        src = f'<p class="aux">{e(it["source"])}</p>' if it.get("source") else ""
+        quote_ = f'<blockquote>{mark_names(it["quote"])}</blockquote>' if it.get("quote") else ""
+        ask = f'<p class="body"><span class="k">할 일</span>{rich(it["ask"])}</p>' if it.get("ask") else ""
+        out += (f'<li class="card"><div class="row"><div class="main"><p class="lead">{rich(it.get("from"))}</p>{src}</div>'
+                f'<div class="side">{side}</div></div>{quote_}{ask}</li>')
     return f'<ul class="cards">{out}</ul>'
 
 
-def simple_list(items, cls="plain", none="없음"):
-    if not items:
-        return empty(none)
-    out = ""
-    for it in items:
-        lead = f'<span class="k">{e(it["source"])}</span>' if it.get("source") else ""
-        meta = f' <span class="meta-inline">{e(it["meta"])}</span>' if it.get("meta") else ""
-        out += f'<li>{lead}{e(it.get("text"))}{meta} {link(it.get("url"))}</li>'
-    return f'<ul class="{cls}">{out}</ul>'
-
-
 def loops_block(d):
-    groups = [("내가 한 약속", "promised"), ("내가 기다리는 답", "waiting"), ("이월", "carried"), ("해결", "resolved")]
+    """약속·기다림·이월은 펼쳐 두고, 할 일이 없는 '해결'은 접는다."""
+    groups = [("내가 한 약속", "promised"), ("내가 기다리는 답", "waiting"), ("이월", "carried")]
     out = ""
     for title, key in groups:
         if d.get(key):
-            out += f'<h3>{title} <span class="count">{len(d[key])}</span></h3>{simple_list(d[key])}'
+            out += (f'<div class="group" id="{key}"><h3>{title} <span class="count">{len(d[key])}</span></h3>'
+                    f'{rows(d[key])}</div>')
+    if d.get("resolved"):
+        out += ('<div class="group" id="resolved">'
+                + fold(f'해결 <span class="count">{len(d["resolved"])}</span>', rows(d["resolved"]), cls="as-h3")
+                + '</div>')
     return out or empty("약속도, 기다리는 답도 없습니다.")
 
 
@@ -168,22 +290,25 @@ def page_ref(name):
         return f'<span class="wpage">{e(name)}</span>'
     rel = hit.relative_to(WIKI.parent).as_posix()
     href = "obsidian://open?path=" + quote(str(hit))
-    return (f'<span class="wpage" title="{e(rel)}">{e(name)}</span> '
-            f'<a class="src" href="{e(href)}">Obsidian에서 열기</a>')
+    return f'<a class="src wpage" href="{e(href)}" title="Obsidian에서 열기 · {e(rel)}">{e(name)}</a>'
 
 
-def refs(it, inline=False):
-    """항목에 붙는 근거: 위키 페이지(page, pages)와 원문 링크(url, links). inline이면 문장 뒤에 이어 붙인다."""
+def refs(it):
+    """항목에 붙는 근거 한 줄: 위키 페이지(page, pages)와 원문 링크(url, links). 문장 안에 섞지 않고 따로 둔다."""
     out = [page_ref(n) for n in ([it.get("page")] if it.get("page") else []) + list(it.get("pages") or [])]
     if it.get("url"):
         out.append(link(it["url"]))
     out += [link(l.get("url"), l.get("label") or "원문") for l in it.get("links") or []]
     out = [x for x in out if x]
-    if not out:
-        return ""
-    if inline:
-        return f' <span class="refs">{" · ".join(out)}</span>'
-    return f'<p class="refs">{" · ".join(out)}</p>'
+    return f'<p class="aux refs">{" · ".join(out)}</p>' if out else ""
+
+
+def sub_rows(items):
+    out = ""
+    for sub in items or []:
+        lead, body = split_lead(sub)
+        out += row(lead, body, extra=refs(sub))
+    return f'<ul class="rows">{out}</ul>' if out else ""
 
 
 def wiki_block(items, ok_note):
@@ -192,27 +317,31 @@ def wiki_block(items, ok_note):
     out = ""
     for it in items or []:
         num = f'<span class="wiki-n">{e(it["count"])}</span>' if it.get("count") is not None else ""
-        subs = "".join(f'<li>{e(sub.get("text"))}{refs(sub, inline=True)}</li>' for sub in it.get("items") or [])
-        subs = f'<ul class="sub">{subs}</ul>' if subs else ""
-        action = f'<p class="todo"><span class="k">할 일</span>{e(it["action"])}</p>' if it.get("action") else ""
-        out += (f'<li><p class="row-title">{num}{e(it.get("label"))}</p>'
-                f'<p class="detail">{e(it.get("text"))}</p>{subs}{refs(it)}{action}</li>')
-    out = f'<ul class="wiki">{out}</ul>' if out else ""
-    return out + (f'<p class="note">{e(ok_note)}</p>' if ok_note else "")
+        text = f'<p class="body">{rich(it["text"])}</p>' if it.get("text") else ""
+        action = f'<p class="body"><span class="k">할 일</span>{rich(it["action"])}</p>' if it.get("action") else ""
+        subs = it.get("items") or []
+        subs = fold(f'항목 {len(subs)}개 보기', sub_rows(subs)) if subs else ""
+        out += f'<li class="entry"><p class="lead">{num}{rich(it.get("label"))}</p>{text}{action}{refs(it)}{subs}</li>'
+    out = f'<ul class="entries">{out}</ul>' if out else ""
+    return out + (f'<p class="aux note">{rich(ok_note)}</p>' if ok_note else "")
 
 
 def status_block(items):
+    """수집 상태는 참고용이라 접어 둔다. 실패·잘림이 있으면 펼친다."""
     if not items:
         return empty()
-    rows = ""
+    trs, tally = "", {}
     for it in items:
         state = it.get("state") or ""
-        note = f'<span class="meta-inline">{e(it["note"])}</span>' if it.get("note") else ""
-        rows += (f'<tr><th scope="row">{e(it.get("source"))}</th>'
-                 f'<td><span class="state {STATE_CLASS.get(state, "warn")}">{e(state)}</span> {note}</td>'
-                 f'<td class="n">{e(it.get("read", "-"))}</td><td class="n">{e(it.get("shown", "-"))}</td></tr>')
-    return (f'<div class="scroll"><table><thead><tr><th scope="col">소스</th><th scope="col">상태</th>'
-            f'<th scope="col" class="n">읽음</th><th scope="col" class="n">올림</th></tr></thead><tbody>{rows}</tbody></table></div>')
+        tally[state] = tally.get(state, 0) + 1
+        note = f'<span class="aux">{e(it["note"])}</span>' if it.get("note") else ""
+        trs += (f'<tr><th scope="row">{e(it.get("source"))}</th>'
+                f'<td><span class="state {STATE_CLASS.get(state, "warn")}">{e(state)}</span> {note}</td>'
+                f'<td class="n">{e(it.get("read", "-"))}</td><td class="n">{e(it.get("shown", "-"))}</td></tr>')
+    table = (f'<div class="scroll"><table><thead><tr><th scope="col">소스</th><th scope="col">상태</th>'
+             f'<th scope="col" class="n">읽음</th><th scope="col" class="n">올림</th></tr></thead><tbody>{trs}</tbody></table></div>')
+    summary = " · ".join(f'{e(k)} {v}' for k, v in tally.items())
+    return fold(f'소스 {len(items)}곳 — {summary}', table, open_=any(k in ("실패", "잘림") for k in tally))
 
 
 def suggestions_block(items):
@@ -220,137 +349,171 @@ def suggestions_block(items):
         return empty("제안할 것이 없습니다.")
     out = ""
     for n, it in enumerate(items, 1):
-        why = f'<p class="detail">{e(it["why"])}</p>' if it.get("why") else ""
+        why = f'<p class="body">{rich(it["why"])}</p>' if it.get("why") else ""
         say = ""
         if it.get("say"):
-            hint = f'<span class="meta-inline">{e(it["say_note"])}</span>' if it.get("say_note") else ""
-            say = (f'<p class="say"><span class="k">이렇게 말하면 됩니다</span>'
-                   f'<code id="say-{n}">{e(it["say"])}</code>'
-                   f'<button type="button" class="copy" data-copy="say-{n}">복사</button>{hint}</p>')
-        how = f'<p class="todo"><span class="k">방법</span>{e(it["how"])}</p>' if it.get("how") else ""
-        subs = "".join(f'<li>{e(sub.get("text"))}{refs(sub, inline=True)}</li>' for sub in it.get("items") or [])
-        subs = f'<ul class="sub">{subs}</ul>' if subs else ""
-        out += (f'<li><p class="row-title"><span class="pill tidy">{e(it.get("kind"))}</span>{e(it.get("title"))}</p>'
-                f'{why}{subs}{refs(it)}{say}{how}</li>')
-    return f'<ul class="sugg">{out}</ul>'
+            hint = f'<p class="aux note">{rich(it["say_note"])}</p>' if it.get("say_note") else ""
+            say = (f'<div class="say"><code id="say-{n}">{e(it["say"])}</code>'
+                   f'<button type="button" class="copy" data-copy="say-{n}">복사</button></div>{hint}')
+        how = f'<p class="body"><span class="k">방법</span>{rich(it["how"])}</p>' if it.get("how") else ""
+        out += (f'<li class="entry"><p class="lead"><span class="pill tidy">{e(it.get("kind"))}</span>{rich(it.get("title"))}</p>'
+                f'{why}{sub_rows(it.get("items"))}{say}{how}{refs(it)}</li>')
+    note = '<p class="aux note">색 칸의 문장을 복사해 대화창에 붙여넣으면 됩니다. ___ 자리는 채워서 보냅니다.</p>'
+    return note + f'<ul class="entries">{out}</ul>'
 
 
 STYLE = """
-/* 레이아웃: 처음부터 끝까지 한 단 720px. 위에서 아래로 읽는 순서가 곧 우선순위다. 옆으로 나란히 놓는 절은 없다. */
+/* 레이아웃: 한 단 720px. 맨 위 건수 띠로 전체를 먼저 보고, 아래는 모든 목록이 같은 행 모양(왼쪽 머리말·본문, 오른쪽 날짜·링크)이다.
+   글자는 세 단계뿐이다: 제목 15 / 본문 14 / 보조 12.5. 줄 높이는 본문 22px, 보조 줄 18px로 고정하고 한 줄 안의 조각은 그 값을 물려받는다.
+   간격은 4·8·16·32 네 값만 쓴다. 할 일이 없는 것(해결, 하위 항목, 수집 상태)은 접어 둔다. */
 :root {
   --bg: #eef1f4; --surface: #ffffff; --ink: #18222d; --muted: #5d6b79; --line: #d5dbe2;
   --accent: #c2570c; --accent-soft: #fbe9d9;
   --reply: #b3261e; --reply-soft: #fbe3e1; --promise: #1f5fa8; --promise-soft: #e0ebf8;
-  --ok: #1d7044; --ok-soft: #dff1e6; --warn: #8a5a00; --warn-soft: #f8ecd0; --off: #5d6b79; --off-soft: #e4e8ec;
+  --ok: #1d7044; --ok-soft: #dff1e6; --warn: #8a5a00; --warn-soft: #f8ecd0; --off: #5d6b79; --off-soft: #e4e8ec; --who: rgba(226, 217, 251, .5);
   --sans: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --t1: 15px; --t2: 14px; --t3: 12.5px; --lh: 22px; --lh-aux: 18px;
+  --s1: 4px; --s2: 8px; --s3: 16px; --s4: 32px;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #12171d; --surface: #1b222b; --ink: #e6ebf0; --muted: #9aa7b4; --line: #303a46;
   --accent: #f0a05a; --accent-soft: #3a2a1c;
   --reply: #ff8f86; --reply-soft: #3d1f1d; --promise: #8dbaf0; --promise-soft: #1c2c40;
-  --ok: #7dcea0; --ok-soft: #1a3226; --warn: #e5bd62; --warn-soft: #382d14; --off: #9aa7b4; --off-soft: #262e38;
+  --ok: #7dcea0; --ok-soft: #1a3226; --warn: #e5bd62; --warn-soft: #382d14; --off: #9aa7b4; --off-soft: #262e38; --who: rgba(58, 47, 102, .5);
   color-scheme: dark } }
 :root[data-theme="dark"] {
   --bg: #12171d; --surface: #1b222b; --ink: #e6ebf0; --muted: #9aa7b4; --line: #303a46;
   --accent: #f0a05a; --accent-soft: #3a2a1c;
   --reply: #ff8f86; --reply-soft: #3d1f1d; --promise: #8dbaf0; --promise-soft: #1c2c40;
-  --ok: #7dcea0; --ok-soft: #1a3226; --warn: #e5bd62; --warn-soft: #382d14; --off: #9aa7b4; --off-soft: #262e38;
+  --ok: #7dcea0; --ok-soft: #1a3226; --warn: #e5bd62; --warn-soft: #382d14; --off: #9aa7b4; --off-soft: #262e38; --who: rgba(58, 47, 102, .5);
   color-scheme: dark }
-body { background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.6;
+body { background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: var(--t2); line-height: var(--lh);
   padding-block: 28px 56px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-.page { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+.page { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s4); }
 .page p, .page h1, .page h2, .page h3, .page ul, .page ol, .page blockquote { margin: 0; }
 .page ul, .page ol { padding: 0; list-style: none; }
-a.src { color: var(--promise); font-size: 12.5px; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
-a.src:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.top { display: flex; flex-direction: column; gap: 20px; }
-.head { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; color: var(--muted); }
-h1 { font-size: clamp(30px, 6vw, 44px); line-height: 1.1; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-h1 span { color: var(--accent); }
-.summary { font-size: 16px; text-wrap: pretty; }
-
-.wx { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
-.wx-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 20px; }
-.wx-label { font-size: 12px; color: var(--muted); letter-spacing: .04em; }
-.wx-label span { font-family: var(--mono); letter-spacing: 0; }
-.wx-now strong { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-right: 6px; }
-.wx-facts, .wx-tom { font-size: 13px; color: var(--muted); }
-.wx-tip { font-size: 13.5px; }
-.wx-hours { display: flex; gap: 10px; align-items: flex-end; height: 92px; margin-block: 8px 4px; }
-.wx-hours li { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 2px; font-family: var(--mono); font-size: 11px; color: var(--muted); position: relative; }
-.wx-bar { width: 100%; background: var(--accent-soft); border-top: 2px solid var(--accent); min-height: 4px; flex: 0 0 auto; }
-.wx-t { color: var(--ink); }
-.wx-pop { position: absolute; top: 0; right: 0; color: var(--promise); }
-
-section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-h2 { font-size: 15px; font-weight: 700; letter-spacing: .02em; color: var(--ink); margin-top: 8px; display: flex; align-items: baseline; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
-h3 { font-size: 13px; font-weight: 600; margin-top: 6px; }
-.count { font-family: var(--mono); font-weight: 400; color: var(--muted); letter-spacing: 0; }
-.none { color: var(--muted); font-size: 14px; }
-.meta, .meta-inline, .note { font-size: 12.5px; color: var(--muted); }
-.detail { font-size: 14px; color: var(--ink); }
-.k { display: inline-block; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-right: 8px; letter-spacing: .03em; }
-.row-title { font-weight: 600; }
-
-.focus { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
-.focus li { display: flex; gap: 12px; padding: 14px 16px; align-items: flex-start; }
-.focus li + li { border-top: 1px solid var(--line); }
-.focus input { margin: 5px 0 0; width: 17px; height: 17px; accent-color: var(--accent); flex: none; }
-.focus-body { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.focus-title { font-size: 16px; font-weight: 600; line-height: 1.45; text-wrap: pretty; }
-.num { font-family: var(--mono); font-weight: 400; color: var(--muted); margin-right: 8px; }
-.focus li:has(input:checked) .focus-title label, .focus li:has(input:checked) .detail { color: var(--muted); text-decoration: line-through; }
-.pill { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-right: 8px; vertical-align: 2px; white-space: nowrap; }
+/* 글자 세 단계. 글의 역할은 네 가지 모양으로만 구분한다:
+   주제 = 굵게(.lead, h2, h3, .k) / 일반 안내 = 본문색(.body, .note) / 남의 말 인용 = 회색(.said, blockquote) / 사람·회사 = 굵게+연보라(.who).
+   작은 회색(.aux, .side)은 날짜·출처·참석자·링크 같은 부가 정보에만 쓴다. */
+.lead { font-size: var(--t1); font-weight: 600; text-wrap: pretty; overflow-wrap: anywhere; }
+.body { overflow-wrap: anywhere; }
+.said, blockquote { color: var(--muted); }
+.who { font-weight: 600; background: var(--who); color: var(--ink); padding: 0 3px; border-radius: 3px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.aux, .side, .none { font-size: var(--t3); color: var(--muted); }
+.aux { line-height: var(--lh-aux); overflow-wrap: anywhere; }
+.aux.note { color: var(--ink); }
+.k { font-size: var(--t3); font-weight: 600; color: var(--ink); margin-right: var(--s2); }
+.count { font-family: var(--mono); font-size: var(--t3); font-weight: 400; color: var(--muted); }
+a.src { color: var(--promise); font-size: var(--t3); text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+a.src:focus-visible, input:focus-visible, summary:focus-visible, .copy:focus-visible, .glance a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a.wpage, span.wpage { background: var(--off-soft); color: var(--ink); padding: 0 6px; border-radius: 4px; text-decoration: none; white-space: normal; font-size: var(--t3); }
+a.wpage:hover { text-decoration: underline; }
+.pill { font-size: var(--t3); font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-right: var(--s2); white-space: nowrap; }
 .pill.reply { background: var(--reply-soft); color: var(--reply); }
 .pill.promise { background: var(--promise-soft); color: var(--promise); }
 .pill.due { background: var(--accent-soft); color: var(--accent); }
 .pill.check { background: var(--warn-soft); color: var(--warn); }
 .pill.tidy { background: var(--off-soft); color: var(--off); }
 
-.sched li { display: flex; gap: 14px; padding-block: 8px; }
+/* 머리 */
+.top { display: flex; flex-direction: column; gap: var(--s3); }
+.head { min-width: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.eyebrow { font-family: var(--mono); font-size: var(--t3); letter-spacing: .08em; color: var(--muted); }
+h1 { font-size: clamp(30px, 6vw, 44px); line-height: 1.1; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+h1 span { color: var(--accent); }
+.summary { font-size: var(--t1); text-wrap: pretty; }
+
+.wx { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: var(--s3); display: flex; flex-direction: column; gap: var(--s1); }
+.wx-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s1) var(--s3); }
+.wx-label, .wx-facts, .wx-tom { font-size: var(--t3); color: var(--muted); }
+.wx-label span { font-family: var(--mono); }
+.wx-now strong { font-size: 26px; line-height: 32px; font-weight: 600; font-variant-numeric: tabular-nums; margin-right: 6px; }
+.wx-hours { display: flex; gap: var(--s2); align-items: flex-end; height: 92px; margin-block: var(--s2) var(--s1); }
+.wx-hours li { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 2px; font-family: var(--mono); font-size: var(--t3); line-height: var(--lh-aux); color: var(--muted); position: relative; }
+.wx-bar { width: 100%; background: var(--accent-soft); border-top: 2px solid var(--accent); min-height: 4px; flex: 0 0 auto; }
+.wx-t { color: var(--ink); }
+.wx-pop { position: absolute; top: 0; right: 0; color: var(--promise); }
+
+/* 건수 띠 */
+.glance { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.glance a { background: var(--surface); padding: var(--s2); display: flex; flex-direction: column; text-decoration: none; color: var(--muted); font-size: var(--t3); line-height: var(--lh-aux); min-width: 0; }
+.glance b { font-family: var(--mono); font-size: var(--t1); line-height: var(--lh); font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }
+.glance a.zero b { color: var(--muted); font-weight: 400; }
+.glance a:hover span { color: var(--ink); text-decoration: underline; }
+
+/* 절 */
+section { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; scroll-margin-top: var(--s3); }
+h2 { font-size: var(--t1); line-height: var(--lh); font-weight: 700; display: flex; align-items: baseline; gap: var(--s2); padding-bottom: var(--s2); border-bottom: 2px solid var(--ink); }
+h3, .fold.as-h3 > summary { font-size: var(--t2); line-height: var(--lh); font-weight: 700; color: var(--ink); }
+.group { display: flex; flex-direction: column; gap: var(--s2); scroll-margin-top: var(--s3); }
+.main { min-width: 0; display: flex; flex-direction: column; }
+
+/* 공통 행: 왼쪽 머리말·본문, 오른쪽 날짜·링크 */
+.rows { display: flex; flex-direction: column; }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--s3); align-items: start; }
+.rows > .row { padding-block: var(--s2); border-top: 1px solid var(--line); }
+.side { text-align: right; max-width: 9.5rem; font-variant-numeric: tabular-nums; }
+.side span { white-space: normal; }
+
+.focus { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.focus li { display: flex; gap: var(--s3); padding: var(--s3); align-items: flex-start; }
+.focus li + li { border-top: 1px solid var(--line); }
+.focus input { margin: 3px 0 0; width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+.focus .main { gap: var(--s1); }
+.num { font-family: var(--mono); font-weight: 400; color: var(--muted); margin-right: var(--s2); }
+.focus li:has(input:checked) .lead label, .focus li:has(input:checked) .body { color: var(--muted); text-decoration: line-through; }
+.focus li:has(input:checked) .who { background: none; color: inherit; }
+
+.sched li { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); column-gap: var(--s3); padding-block: var(--s2); }
 .sched li + li { border-top: 1px solid var(--line); }
-.time { font-family: var(--mono); font-size: 13px; color: var(--accent); flex: 0 0 96px; font-variant-numeric: tabular-nums; padding-top: 2px; }
-.sched div { min-width: 0; }
+.time { font-family: var(--mono); font-size: var(--t3); color: var(--accent); font-variant-numeric: tabular-nums; }
+.sched .main { gap: var(--s1); }
 
-.cards { display: flex; flex-direction: column; gap: 12px; }
-.cards li { border-left: 3px solid var(--reply); padding: 2px 0 2px 14px; display: flex; flex-direction: column; gap: 6px; }
-blockquote { font-size: 14px; color: var(--ink); white-space: pre-line; overflow-wrap: anywhere; }
-.plain { display: flex; flex-direction: column; gap: 8px; }
-.plain li { font-size: 14.5px; overflow-wrap: anywhere; }
+.cards { display: flex; flex-direction: column; gap: var(--s3); }
+.card { border-left: 3px solid var(--reply); padding-left: var(--s3); display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+blockquote { white-space: pre-line; overflow-wrap: anywhere; }
 
-.wiki, .sugg { display: flex; flex-direction: column; }
-.wiki > li, .sugg > li { display: flex; flex-direction: column; gap: 6px; padding-block: 14px; min-width: 0; }
-.wiki > li + li, .sugg > li + li { border-top: 1px solid var(--line); }
-.wiki > li:first-child, .sugg > li:first-child { padding-top: 2px; }
-.wiki-n { font-family: var(--mono); font-weight: 600; color: var(--accent); margin-right: 8px; font-variant-numeric: tabular-nums; }
-.sub { display: flex; flex-direction: column; gap: 4px; margin-block: 2px; }
-.sub li { font-size: 14px; overflow-wrap: anywhere; position: relative; padding-left: 14px; }
-.sub li::before { content: "·"; position: absolute; left: 3px; color: var(--muted); font-weight: 700; }
-.refs { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; line-height: 2; }
-span.wpage { font-size: 12.5px; display: inline; background: var(--off-soft); color: var(--ink); padding: 1px 7px; border-radius: 4px; }
-.todo { font-size: 14px; }
-.say { font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.say .k { margin-right: 0; }
-.say code { font-family: var(--mono); font-size: 13px; background: var(--accent-soft); color: var(--ink); padding: 3px 9px; border-radius: 4px; overflow-wrap: anywhere; user-select: all; min-width: 0; }
-.copy { font: inherit; font-size: 12px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 2px 9px; cursor: pointer; }
+.entries { display: flex; flex-direction: column; }
+.entry { display: flex; flex-direction: column; gap: var(--s1); padding-block: var(--s3); min-width: 0; }
+.entry + .entry { border-top: 1px solid var(--line); }
+.entry:first-child { padding-top: 0; }
+.wiki-n { font-family: var(--mono); color: var(--accent); margin-right: var(--s2); font-variant-numeric: tabular-nums; }
+.entry .rows { margin-top: var(--s1); }
+
+/* 접는 블록 */
+.fold > summary { cursor: pointer; list-style: none; font-size: var(--t3); line-height: var(--lh); color: var(--promise); width: fit-content; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before { content: "▸"; display: inline-block; width: 1.1em; color: var(--muted); }
+.fold[open] > summary::before { content: "▾"; }
+.fold[open] > summary { margin-bottom: var(--s2); }
+.fold.as-h3 > summary .count { margin-left: 2px; }
+
+.say { display: flex; gap: var(--s2); align-items: flex-start; }
+.say code { flex: 1; min-width: 0; font-family: var(--mono); font-size: var(--t3); line-height: var(--lh); background: var(--accent-soft); color: var(--ink); padding: var(--s1) var(--s2); border-radius: 4px; overflow-wrap: anywhere; user-select: all; }
+.copy { font: inherit; font-size: var(--t3); line-height: var(--lh); color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 3px var(--s2); cursor: pointer; flex: none; }
 .copy:hover { color: var(--ink); border-color: var(--muted); }
-.copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .scroll { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
-th, td { text-align: left; padding: 7px 10px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
-thead th { font-size: 11.5px; color: var(--muted); font-weight: 600; letter-spacing: .04em; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: var(--s2) var(--s2) var(--s2) 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { font-size: var(--t3); color: var(--muted); font-weight: 600; }
 tbody th { font-weight: 600; white-space: nowrap; }
-.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.state { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
+.n { text-align: right; font-family: var(--mono); font-size: var(--t3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.state { font-size: var(--t3); font-weight: 600; padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
 .state.ok { background: var(--ok-soft); color: var(--ok); }
 .state.off { background: var(--off-soft); color: var(--off); }
 .state.bad { background: var(--reply-soft); color: var(--reply); }
 .state.warn { background: var(--warn-soft); color: var(--warn); }
-footer { font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 12px; }
+footer { font-size: var(--t3); line-height: var(--lh-aux); color: var(--muted); border-top: 1px solid var(--line); padding-top: var(--s3); }
+
+@media (max-width: 520px) {
+  .row { grid-template-columns: minmax(0, 1fr); }
+  .side { text-align: left; max-width: none; }
+  .sched li { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
 """
 
 SCRIPT = """
@@ -370,11 +533,23 @@ SCRIPT = """
       try { navigator.clipboard.writeText(el.textContent).then(done, select); } catch (err) { select(); }
     });
   });
+  document.querySelectorAll('.glance a').forEach(function (a) {
+    a.addEventListener('click', function (ev) {
+      var el = document.getElementById(a.getAttribute('href').slice(1));
+      if (!el) return;
+      ev.preventDefault();
+      var fold = el.querySelector('details.as-h3');
+      if (fold) fold.open = true;
+      el.scrollIntoView();
+    });
+  });
 })();
 """
 
 
 def render(d):
+    global NAME_RE
+    NAME_RE = name_pattern(collect_names(d.get("names")))
     date = d.get("date", "")
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", date)
     big = f'{int(m.group(2))}월 {int(m.group(3))}일' if m else e(date)
@@ -390,19 +565,20 @@ def render(d):
 <header class="head">
 <p class="eyebrow">모닝 브리핑 · {e(date)}</p>
 <h1>{big}{weekday}</h1>
-<p class="summary">{e(d.get("summary"))}</p>
-<p class="meta">구간 {e(d.get("window"))}</p>
+<p class="summary">{rich(d.get("summary"))}</p>
+<p class="aux">구간 {e(d.get("window"))}</p>
 </header>
 {weather_block(d.get("weather"))}
+{glance_block(d)}
 </div>
-<section><h2>오늘 챙길 것 <span class="count">{len(d.get("focus") or [])}</span></h2>{focus_block(d.get("focus"), date)}</section>
-<section><h2>오늘 일정 <span class="count">{len(d.get("schedule") or [])}</span></h2>{schedule_block(d.get("schedule"), d.get("schedule_note"))}</section>
-<section><h2>놓친 것 · 답할 것 <span class="count">{len(reply)}</span></h2>{reply_block(reply)}</section>
-<section><h2>약속과 대기</h2>{loops_block(d)}</section>
-<section><h2>놓친 것 · 알아둘 것 <span class="count">{len(fyi)}</span></h2>{simple_list(fyi, none="알아둘 변화가 없습니다.")}</section>
-<section><h2>위키 점검</h2>{wiki_block(d.get("wiki"), d.get("wiki_ok"))}</section>
-<section><h2>제안</h2>{suggestions_block(d.get("suggestions"))}</section>
-<section><h2>수집 상태</h2>{status_block(d.get("status"))}</section>
+<section id="focus"><h2>오늘 챙길 것 <span class="count">{len(d.get("focus") or [])}</span></h2>{focus_block(d.get("focus"), date)}</section>
+<section id="schedule"><h2>오늘 일정 <span class="count">{len(d.get("schedule") or [])}</span></h2>{schedule_block(d.get("schedule"), d.get("schedule_note"))}</section>
+<section id="reply"><h2>놓친 것 · 답할 것 <span class="count">{len(reply)}</span></h2>{reply_block(reply)}</section>
+<section id="fyi"><h2>놓친 것 · 알아둘 것 <span class="count">{len(fyi)}</span></h2>{rows(fyi, none="알아둘 변화가 없습니다.", lead_key="source")}</section>
+<section id="loops"><h2>약속과 대기</h2>{loops_block(d)}</section>
+<section id="wiki"><h2>위키 점검 <span class="count">{len(d.get("wiki") or [])}</span></h2>{wiki_block(d.get("wiki"), d.get("wiki_ok"))}</section>
+<section id="sugg"><h2>제안 <span class="count">{len(d.get("suggestions") or [])}</span></h2>{suggestions_block(d.get("suggestions"))}</section>
+<section id="status"><h2>수집 상태</h2>{status_block(d.get("status"))}</section>
 <footer>{written}밖의 도구는 읽기만 했습니다. 체크 표시는 이 브라우저에만 남습니다.</footer>
 </main>
 <script>{SCRIPT}</script>
