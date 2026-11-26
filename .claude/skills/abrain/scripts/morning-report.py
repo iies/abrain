@@ -27,8 +27,10 @@ DATA.json (없는 키는 그 절을 "없음"으로 그린다):
   "schedule_note": "겹침·미응답 초대·내일 일정 수 등 한 줄",
   "reply":   [{"source": "", "from": "", "when": "11-11 19:03", "quote": "", "ask": "", "url": ""}],
   "fyi":     [{"source": "프로젝트 · 주제 (굵은 머리말이 된다)", "text": "", "url": ""}],
-  "promised": [{"text": "머리말 — 본문", "meta": "", "url": ""}],   # promised·waiting·carried·resolved, wiki의 items 공통:
+  "promised": [{"text": "머리말 — 본문", "meta": "", "url": "", "page": ""}],   # promised·waiting·carried·resolved, wiki의 items 공통:
                                                               # text의 첫 " — " 앞이 굵은 머리말이 된다. "title"을 따로 주면 그것이 머리말이다.
+                                                              # url이 없는 출처(회의 발언 등)는 page(위키 페이지 이름)나 pages로 확인할 곳을 준다.
+                                                              # promised·waiting·carried에서 같은 url이 두 묶음에 나오거나 url·page가 모두 없는 행은 경고로 알린다 (check()).
   "waiting":  [{"text": "", "meta": "", "url": ""}],
   "carried":  [{"text": "", "meta": "3일째", "url": ""}],
   "resolved": [{"text": "", "meta": "", "url": ""}],
@@ -201,7 +203,10 @@ def rows(items, none="없음", lead_key=None):
             lead, body = str(it[lead_key]), str(it.get("text") or "")
         else:
             lead, body = split_lead(it)
-        out += row(lead, body, it.get("meta"), it.get("url"))
+        pages = [page_ref(n) for n in ([it.get("page")] if it.get("page") else []) + list(it.get("pages") or [])]
+        pages = [x for x in pages if x]
+        extra = f'<p class="aux refs">{" · ".join(pages)}</p>' if pages else ""
+        out += row(lead, body, it.get("meta"), it.get("url"), extra=extra)
     return f'<ul class="rows">{out}</ul>'
 
 
@@ -271,11 +276,11 @@ def loops_block(d):
     out = ""
     for title, key in groups:
         if d.get(key):
-            out += (f'<div class="group" id="{key}"><h3>{title} <span class="count">{len(d[key])}</span></h3>'
+            out += (f'<div class="group" id="{key}"><h3>{title} <span class="count">{len(d[key])}건</span></h3>'
                     f'{rows(d[key])}</div>')
     if d.get("resolved"):
         out += ('<div class="group" id="resolved">'
-                + fold(f'해결 <span class="count">{len(d["resolved"])}</span>', rows(d["resolved"]), cls="as-h3")
+                + fold(f'해결 <span class="count">{len(d["resolved"])}건</span>', rows(d["resolved"]), cls="as-h3")
                 + '</div>')
     return out or empty("약속도, 기다리는 답도 없습니다.")
 
@@ -571,18 +576,36 @@ def render(d):
 {weather_block(d.get("weather"))}
 {glance_block(d)}
 </div>
-<section id="focus"><h2>오늘 챙길 것 <span class="count">{len(d.get("focus") or [])}</span></h2>{focus_block(d.get("focus"), date)}</section>
-<section id="schedule"><h2>오늘 일정 <span class="count">{len(d.get("schedule") or [])}</span></h2>{schedule_block(d.get("schedule"), d.get("schedule_note"))}</section>
-<section id="reply"><h2>놓친 것 · 답할 것 <span class="count">{len(reply)}</span></h2>{reply_block(reply)}</section>
-<section id="fyi"><h2>놓친 것 · 알아둘 것 <span class="count">{len(fyi)}</span></h2>{rows(fyi, none="알아둘 변화가 없습니다.", lead_key="source")}</section>
+<section id="focus"><h2>오늘 챙길 것 <span class="count">{len(d.get("focus") or [])}건</span></h2>{focus_block(d.get("focus"), date)}</section>
+<section id="schedule"><h2>오늘 일정 <span class="count">{len(d.get("schedule") or [])}건</span></h2>{schedule_block(d.get("schedule"), d.get("schedule_note"))}</section>
+<section id="reply"><h2>놓친 것 · 답할 것 <span class="count">{len(reply)}건</span></h2>{reply_block(reply)}</section>
+<section id="fyi"><h2>놓친 것 · 알아둘 것 <span class="count">{len(fyi)}건</span></h2>{rows(fyi, none="알아둘 변화가 없습니다.", lead_key="source")}</section>
 <section id="loops"><h2>약속과 대기</h2>{loops_block(d)}</section>
-<section id="wiki"><h2>위키 점검 <span class="count">{len(d.get("wiki") or [])}</span></h2>{wiki_block(d.get("wiki"), d.get("wiki_ok"))}</section>
-<section id="sugg"><h2>제안 <span class="count">{len(d.get("suggestions") or [])}</span></h2>{suggestions_block(d.get("suggestions"))}</section>
+<section id="wiki"><h2>위키 점검 <span class="count">{len(d.get("wiki") or [])}건</span></h2>{wiki_block(d.get("wiki"), d.get("wiki_ok"))}</section>
+<section id="sugg"><h2>제안 <span class="count">{len(d.get("suggestions") or [])}건</span></h2>{suggestions_block(d.get("suggestions"))}</section>
 <section id="status"><h2>수집 상태</h2>{status_block(d.get("status"))}</section>
 <footer>{written}밖의 도구는 읽기만 했습니다. 체크 표시는 이 브라우저에만 남습니다.</footer>
 </main>
 <script>{SCRIPT}</script>
 '''
+
+
+def check(d):
+    """약속·기다리는 답·이월의 행을 점검해 경고 문장을 돌려준다. 보고서는 그대로 만들고, 고칠지는 에이전트가 정한다.
+    같은 대화가 두 묶음에 올라가면 할 일이 둘로 보이고, 확인할 곳이 없는 행은 무슨 일인지 되짚을 수 없다."""
+    names = {"promised": "내가 한 약속", "waiting": "내가 기다리는 답", "carried": "이월"}
+    warns, seen = [], {}
+    for key, title in names.items():
+        for i, it in enumerate(d.get(key) or [], 1):
+            head = str(it.get("title") or it.get("text") or "")[:30]
+            url = str(it.get("url") or "").strip()
+            if not url and not it.get("page") and not it.get("pages"):
+                warns.append(f'{title} {i}번째 행에 확인할 곳(url, page)이 없다: {head}')
+            if url:
+                if url in seen and seen[url][0] != key:
+                    warns.append(f'같은 링크가 {names[seen[url][0]]} {seen[url][1]}번째와 {title} {i}번째에 있다: {head}')
+                seen.setdefault(url, (key, i))
+    return warns
 
 
 def main():
@@ -601,6 +624,8 @@ def main():
     out = Path(args[1])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
+    for w in check(data):
+        print("경고: " + w)
     print(f"보고서: {out} ({len(page.encode('utf-8')) // 1024 + 1}KB)")
 
 
